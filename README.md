@@ -30,7 +30,8 @@ NXShare is also available in the Homebrew App Store
 
 - Launch NXShare from the Homebrew Launcher (Applet Mode)
 - The screen shows a URL / QR code. Open the URL in any browser on the same network, or scan the QR code
--  Browse, preview and download your media
+- Browse, preview and download your media
+- After taking more screenshots, press **Y** on the Switch or tap refresh in the browser to rescan without relaunching
 
 ---
 

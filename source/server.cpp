@@ -333,8 +333,8 @@ void Server::handleMedia(int sock, const ClientRequest& req) {
         return;
     }
     
-    const MediaFile* file = m_gallery->findByFilename(filename);
-    if (!file) {
+    MediaFile file;
+    if (!m_gallery->copyByFilename(filename, file)) {
         sendNotFound(sock);
         return;
     }
@@ -361,16 +361,16 @@ void Server::handleThumb(int sock, const ClientRequest& req) {
     filename = urlDecode(filename);
     if (filename.find("..") != std::string::npos) { sendNotFound(sock); return; }
 
-    const MediaFile* file = m_gallery->findByFilename(filename);
-    if (!file) { sendNotFound(sock); return; }
+    MediaFile file;
+    if (!m_gallery->copyByFilename(filename, file)) { sendNotFound(sock); return; }
 
     // PNG files have no capsa entry — serve the actual PNG file as thumbnail
     // The browser scales it down via CSS; lazy loading keeps performance acceptable
     {
-        const std::string& fp = file->fullPath;
+        const std::string& fp = file.fullPath;
         std::string ext4 = fp.size() > 4 ? fp.substr(fp.size()-4) : "";
         std::transform(ext4.begin(), ext4.end(), ext4.begin(), ::tolower);
-        if (file->gameId == "png" || ext4 == ".png") {
+        if (file.gameId == "png" || ext4 == ".png") {
             FILE* f = fopen(fp.c_str(), "rb");
             if (f) {
                 fseek(f, 0, SEEK_END);
@@ -440,7 +440,7 @@ void Server::handleThumb(int sock, const ClientRequest& req) {
         send(sock, (const char*)placeholder, sizeof(placeholder), 0);
         return;
     }
-    sendFile(sock, file->fullPath, getMimeType(file->fullPath));
+    sendFile(sock, file.fullPath, getMimeType(file.fullPath));
 }
 
 void Server::sendResponse(int sock, int code, const std::string& contentType,
@@ -449,6 +449,7 @@ void Server::sendResponse(int sock, int code, const std::string& contentType,
     header << "HTTP/1.1 " << code << " OK\r\n";
     header << "Content-Type: " << contentType << "\r\n";
     header << "Content-Length: " << body.size() << "\r\n";
+    header << "Cache-Control: no-store\r\n";
     header << "Access-Control-Allow-Origin: *\r\n";
     header << "Connection: close\r\n";
     header << "\r\n";

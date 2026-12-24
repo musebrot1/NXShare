@@ -147,8 +147,16 @@ void UI::drawInfo(const std::string& ip, int port, int mediaCount) {
     drawRect(0, barY, FB_WIDTH, 1, COL_BORDER);
     drawRect(0, barY + 1, FB_WIDTH, FB_HEIGHT - barY - 1, COL_SURFACE);
 
-    drawTextCentered("Press  [+]  to exit", barY + 8, COL_MUTED, 2);
+    drawTextCentered("Press  [Y]  to rescan     [+]  to exit", barY + 8, COL_MUTED, 2);
     drawTextCentered("NXShare v1.9.0  ---  by musebrot <3", barY + 30, COL_DIM, 2);
 
+    present();
+}
+
+void UI::drawScanning() {
+    m_buf = (u32*)framebufferBegin(&m_fb, &m_stride);
+    clear(COL_BG);
+    drawTextCentered("Scanning album...", FB_HEIGHT / 2 - 24, COL_TEXT, 3);
+    drawTextCentered("Looking for new screenshots and videos", FB_HEIGHT / 2 + 20, COL_MUTED, 2);
     present();
 }

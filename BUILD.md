@@ -96,6 +96,7 @@ Copy `NXShare.nro` to the `switch/` folder on your SD card:
 - ✅ SysMMC and emuMMC (album path is detected automatically)
 - ✅ JPG and PNG screenshots, MP4 videos
 - ✅ All modern browsers (Chrome, Firefox, Safari, Edge)
+- ✅ Press Y in the app (or refresh in the browser) to pick up newly taken screenshots
 
 ---
 

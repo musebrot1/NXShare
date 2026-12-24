@@ -15,6 +15,7 @@
 struct AppletHookContext {
     Server* server;
     std::atomic<bool>* refreshNetwork;
+    std::atomic<bool>* refreshGallery;
 };
 
 static std::string getCurrentIpAddress() {
@@ -41,6 +42,7 @@ static void handleAppletHook(AppletHookType hook, void* param) {
     AppletHookContext* context = static_cast<AppletHookContext*>(param);
     context->server->requestRestart();
     context->refreshNetwork->store(true);
+    context->refreshGallery->store(true);
 }
 
 int main(int argc, char* argv[]) {
@@ -60,6 +62,7 @@ int main(int argc, char* argv[]) {
     Gallery gallery;
     gallery.scan();
     int mediaCount = gallery.getCount();
+    int galleryGeneration = gallery.getGeneration();
 
     Server server(PORT, &gallery);
     server.start();
@@ -68,7 +71,8 @@ int main(int argc, char* argv[]) {
     ui.drawInfo(ipAddress, PORT, mediaCount);
 
     std::atomic<bool> refreshNetwork(false);
-    AppletHookContext hookContext{&server, &refreshNetwork};
+    std::atomic<bool> refreshGallery(false);
+    AppletHookContext hookContext{&server, &refreshNetwork, &refreshGallery};
     AppletHookCookie hookCookie{};
     appletSetRestartMessageEnabled(true);
     appletHook(&hookCookie, handleAppletHook, &hookContext);
@@ -80,10 +84,20 @@ int main(int argc, char* argv[]) {
 
         if (kDown & HidNpadButton_Plus) break;
 
-        if (kDown & HidNpadButton_Y) {
+        auto rescanGallery = [&]() {
+            ui.drawScanning();
             gallery.scan();
             mediaCount = gallery.getCount();
+            galleryGeneration = gallery.getGeneration();
             ui.drawInfo(ipAddress, PORT, mediaCount);
+        };
+
+        if (kDown & HidNpadButton_Y) {
+            rescanGallery();
+        }
+
+        if (refreshGallery.exchange(false)) {
+            rescanGallery();
         }
 
         if (refreshNetwork.exchange(false) || ++networkCheckFrames >= 60) {
@@ -94,6 +108,13 @@ int main(int argc, char* argv[]) {
                 server.requestRestart();
                 ui.drawInfo(ipAddress, PORT, mediaCount);
             }
+        }
+
+        int currentGeneration = gallery.getGeneration();
+        if (currentGeneration != galleryGeneration) {
+            galleryGeneration = currentGeneration;
+            mediaCount = gallery.getCount();
+            ui.drawInfo(ipAddress, PORT, mediaCount);
         }
 
         svcSleepThread(16666666ULL);
