@@ -21,6 +21,7 @@ public:
     UI();
     ~UI();
     void drawInfo(const std::string& ip, int port, int mediaCount);
+    void drawScanning();
 
 private:
     Framebuffer m_fb;

@@ -740,7 +740,22 @@ function populateDateFilters(dates) {
   updateDateButtonStyles();
 }
 
-async function init() { await loadFiles(true); setupEvents(); }
+let refreshing = false;
+async function refreshGallery() {
+  if (refreshing) return;
+  if (document.getElementById('lightbox').classList.contains('open')) return;
+  refreshing = true;
+  try {
+    document.getElementById('content').innerHTML = '<div class="status-msg"><div class="spinner"></div><br>Refreshing...</div>';
+    await fetch(`${BASE}/api/refresh`);
+    clearSelection();
+    await loadFiles(true);
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function init() { await refreshGallery(); setupEvents(); }
 
 async function loadFiles(reset = false) {
   if (loading) return;
@@ -910,9 +925,9 @@ function setupEvents() {
     currentFilter = btn.dataset.filter;
     clearSelection(); loadFiles(true);
   }));
-  document.getElementById('refresh-btn').addEventListener('click', async () => {
-    document.getElementById('content').innerHTML = '<div class="status-msg"><div class="spinner"></div><br>Refreshing...</div>';
-    await fetch('/api/refresh'); clearSelection(); await loadFiles(true);
+  document.getElementById('refresh-btn').addEventListener('click', () => { refreshGallery(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshGallery();
   });
   document.getElementById('select-all-btn').addEventListener('click', () => {
     const cards = document.querySelectorAll('.card');

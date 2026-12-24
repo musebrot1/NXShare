@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <mutex>
 #include <switch.h>
 
 enum MediaType {
@@ -28,10 +29,11 @@ public:
 
     void scan();
     int getCount() const;
+    int getGeneration() const;
     int getScreenshotCount() const;
     int getVideoCount() const;
     const std::vector<MediaFile>& getFiles() const;
-    const MediaFile* findByFilename(const std::string& filename) const;
+    bool copyByFilename(const std::string& filename, MediaFile& out) const;
     std::string toJSON(int offset = 0, int limit = 50, const std::string& filter = "",
                        const std::string& game = "", int year = 0, int month = 0,
                        const std::string& storage = "") const;
@@ -44,10 +46,18 @@ public:
     bool serveFileToSocket(const std::string& filename, int sock, long rangeStart, long rangeEnd) const;
 
 private:
+    mutable std::mutex m_mutex;
+    mutable std::mutex m_capsaMutex;
     std::vector<MediaFile> m_files;
-    void scanStorage(CapsAlbumStorage storage);
+    int m_generation = 0;
+
+    void scanStorage(CapsAlbumStorage storage, std::vector<MediaFile>& out);
     void parseFilename(MediaFile& file) const;
-    void resolveGameNames();
-    void scanPngDirectory(const char* dirPath);
+    void resolveGameNames(std::vector<MediaFile>& files);
+    void scanPngDirectory(const char* dirPath, std::vector<MediaFile>& out);
+    const MediaFile* findByFilenameUnlocked(const std::string& filename) const;
+    int screenshotCountUnlocked() const;
+    int videoCountUnlocked() const;
+    std::vector<std::string> gameNamesUnlocked() const;
     static std::string jsonEscape(const std::string& s);
 };

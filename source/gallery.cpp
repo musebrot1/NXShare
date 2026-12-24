@@ -1,4 +1,5 @@
 #include "gallery.hpp"
+#include <mutex>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -55,7 +56,7 @@ static bool parsePngUtcTimestamp(const std::string& name, s64& outTimestamp) {
 }
 
 // Recursively scan a directory tree for PNG files
-void Gallery::scanPngDirectory(const char* dirPath) {
+void Gallery::scanPngDirectory(const char* dirPath, std::vector<MediaFile>& out) {
     DIR* d = opendir(dirPath);
     if (!d) return;
 
@@ -67,7 +68,7 @@ void Gallery::scanPngDirectory(const char* dirPath) {
 
         if (ent->d_type == DT_DIR) {
             // Recurse into subdirectory
-            scanPngDirectory(fullPath.c_str());
+            scanPngDirectory(fullPath.c_str(), out);
             continue;
         }
 
@@ -119,21 +120,30 @@ void Gallery::scanPngDirectory(const char* dirPath) {
             f.time = "Unknown";
         }
 
-        m_files.push_back(f);
+        out.push_back(f);
     }
     closedir(d);
 }
 
 void Gallery::scan() {
-    m_files.clear();
+    std::vector<MediaFile> next;
 
-    // Initialize capsa (capture service)
-    capsaInitialize();
+    {
+        std::lock_guard<std::mutex> capsaLock(m_capsaMutex);
+        capsaInitialize();
 
-    scanStorage(CapsAlbumStorage_Sd);
-    scanStorage(CapsAlbumStorage_Nand);
+        // Album listings are cached by the capture service. Refresh so screenshots
+        // taken after launch show up without restarting the app.
+        capsaResetAlbumMountStatus(CapsAlbumStorage_Sd);
+        capsaResetAlbumMountStatus(CapsAlbumStorage_Nand);
+        capsaRefreshAlbumCache(CapsAlbumStorage_Sd);
+        capsaRefreshAlbumCache(CapsAlbumStorage_Nand);
 
-    capsaExit();
+        scanStorage(CapsAlbumStorage_Sd, next);
+        scanStorage(CapsAlbumStorage_Nand, next);
+
+        capsaExit();
+    }
 
     // Scan for PNG files saved by homebrew tools
     static const char* PNG_DIRS[] = {
@@ -143,21 +153,25 @@ void Gallery::scan() {
         "sdmc:/emuMMC/SD01/Nintendo/Album/PNGs",
     };
     for (const char* dir : PNG_DIRS) {
-        scanPngDirectory(dir);
+        scanPngDirectory(dir, next);
     }
 
     // Resolve game names via NS service
-    resolveGameNames();
+    resolveGameNames(next);
 
     // Sort newest first
-    std::sort(m_files.begin(), m_files.end(), [](const MediaFile& a, const MediaFile& b) {
+    std::sort(next.begin(), next.end(), [](const MediaFile& a, const MediaFile& b) {
         if (a.sortTimestamp != b.sortTimestamp)
             return a.sortTimestamp > b.sortTimestamp;
         return a.filename > b.filename;
     });
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_files.swap(next);
+    m_generation++;
 }
 
-void Gallery::scanStorage(CapsAlbumStorage storage) {
+void Gallery::scanStorage(CapsAlbumStorage storage, std::vector<MediaFile>& out) {
     u64 totalCount = 0;
     Result r = capsaGetAlbumFileCount(storage, &totalCount);
     if (R_FAILED(r) || totalCount == 0) return;
@@ -225,7 +239,7 @@ void Gallery::scanStorage(CapsAlbumStorage storage) {
         file.storage   = storage == CapsAlbumStorage_Nand ? "system" : "sd";
         file.sortTimestamp = localTimestampFromAlbumDateTime(e.file_id.datetime);
         parseFilename(file);
-        m_files.push_back(file);
+        out.push_back(file);
     }
 }
 
@@ -248,17 +262,18 @@ void Gallery::parseFilename(MediaFile& file) const {
 }
 
 bool Gallery::getThumbnail(const std::string& filename, std::vector<uint8_t>& outJpeg) const {
-    const MediaFile* f = findByFilename(filename);
-    if (!f) return false;
+    MediaFile file;
+    if (!copyByFilename(filename, file)) return false;
 
     // capsaLoadAlbumFileThumbnail returns a JPEG for both screenshots and videos
     // Thumbnail size is typically 320x180
     const u64 bufSize = 0x20000; // 128KB - more than enough for a thumbnail
     outJpeg.resize(bufSize);
 
+    std::lock_guard<std::mutex> capsaLock(m_capsaMutex);
     capsaInitialize();
     u64 actualSize = 0;
-    Result r = capsaLoadAlbumFileThumbnail(&f->capsEntry.file_id, &actualSize, outJpeg.data(), bufSize);
+    Result r = capsaLoadAlbumFileThumbnail(&file.capsEntry.file_id, &actualSize, outJpeg.data(), bufSize);
     capsaExit();
 
     if (R_FAILED(r) || actualSize == 0) {
@@ -271,13 +286,13 @@ bool Gallery::getThumbnail(const std::string& filename, std::vector<uint8_t>& ou
 }
 
 
-void Gallery::resolveGameNames() {
+void Gallery::resolveGameNames(std::vector<MediaFile>& files) {
     // Build unique set of application IDs
     std::map<std::string, std::string> nameCache;
 
     if (R_FAILED(nsInitialize())) return;
 
-    for (auto& f : m_files) {
+    for (auto& f : files) {
         if (f.gameId.empty() || f.gameId == "Unknown") continue;
         if (nameCache.count(f.gameId)) {
             f.gameName = nameCache[f.gameId];
@@ -356,7 +371,7 @@ void Gallery::resolveGameNames() {
     nsExit();
 
     // Any file still without a name gets grouped as "Misc"
-    for (auto& f : m_files) {
+    for (auto& f : files) {
         if (f.gameName.empty()) {
             f.gameName = "Misc";
             nameCache[f.gameId] = "Misc";
@@ -364,24 +379,42 @@ void Gallery::resolveGameNames() {
     }
 }
 
-int Gallery::getCount() const { return (int)m_files.size(); }
+int Gallery::getCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return (int)m_files.size();
+}
 
-int Gallery::getScreenshotCount() const {
+int Gallery::getGeneration() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_generation;
+}
+
+int Gallery::screenshotCountUnlocked() const {
     int c = 0;
     for (const auto& f : m_files) if (f.type == MEDIA_SCREENSHOT) c++;
     return c;
 }
 
-int Gallery::getVideoCount() const {
+int Gallery::videoCountUnlocked() const {
     int c = 0;
     for (const auto& f : m_files) if (f.type == MEDIA_VIDEO) c++;
     return c;
 }
 
+int Gallery::getScreenshotCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return screenshotCountUnlocked();
+}
+
+int Gallery::getVideoCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return videoCountUnlocked();
+}
+
 const std::vector<MediaFile>& Gallery::getFiles() const { return m_files; }
 
 
-const MediaFile* Gallery::findByFilename(const std::string& filename) const {
+const MediaFile* Gallery::findByFilenameUnlocked(const std::string& filename) const {
     // First try exact filename match
     for (const auto& f : m_files)
         if (f.filename == filename) return &f;
@@ -392,6 +425,14 @@ const MediaFile* Gallery::findByFilename(const std::string& filename) const {
         if (base == filename) return &f;
     }
     return nullptr;
+}
+
+bool Gallery::copyByFilename(const std::string& filename, MediaFile& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const MediaFile* found = findByFilenameUnlocked(filename);
+    if (!found) return false;
+    out = *found;
+    return true;
 }
 
 std::string Gallery::jsonEscape(const std::string& s) {
@@ -438,6 +479,7 @@ std::string Gallery::jsonEscape(const std::string& s) {
 std::string Gallery::toJSON(int offset, int limit, const std::string& filter,
                             const std::string& game, int year, int month,
                             const std::string& storage) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<const MediaFile*> filtered;
     for (const auto& f : m_files) {
         if (filter == "screenshots" && f.type != MEDIA_SCREENSHOT) continue;
@@ -459,11 +501,11 @@ std::string Gallery::toJSON(int offset, int limit, const std::string& filter,
     json << "\"total\":" << total << ",";
     json << "\"offset\":" << offset << ",";
     json << "\"limit\":" << limit << ",";
-    json << "\"screenshots\":" << getScreenshotCount() << ",";
-    json << "\"videos\":" << getVideoCount() << ",";
+    json << "\"screenshots\":" << screenshotCountUnlocked() << ",";
+    json << "\"videos\":" << videoCountUnlocked() << ",";
     // Game names list
     json << "\"games\":[";
-    auto gnames = getGameNames();
+    auto gnames = gameNamesUnlocked();
     for (int i = 0; i < (int)gnames.size(); i++) {
         if (i) json << ",";
         json << "\"" << jsonEscape(gnames[i]) << "\"";
@@ -531,7 +573,7 @@ std::string Gallery::toJSON(int offset, int limit, const std::string& filter,
 }
 
 
-std::vector<std::string> Gallery::getGameNames() const {
+std::vector<std::string> Gallery::gameNamesUnlocked() const {
     std::vector<std::string> names;
     std::set<std::string> seen;
     for (const auto& f : m_files) {
@@ -545,9 +587,15 @@ std::vector<std::string> Gallery::getGameNames() const {
     return names;
 }
 
+std::vector<std::string> Gallery::getGameNames() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return gameNamesUnlocked();
+}
+
 bool Gallery::serveFileToSocket(const std::string& filename, int sock, long rangeStart, long rangeEnd) const {
-    const MediaFile* f = findByFilename(filename);
-    if (!f) return false;
+    MediaFile file;
+    if (!copyByFilename(filename, file)) return false;
+    const MediaFile* f = &file;
 
     if (f->type == MEDIA_SCREENSHOT) {
         // Screenshots: try fullPath first, fall back to capsaLoadAlbumFile
@@ -593,6 +641,7 @@ bool Gallery::serveFileToSocket(const std::string& filename, int sock, long rang
         // Fallback: capsa
         const u64 bufSize = 2 * 1024 * 1024;
         std::vector<uint8_t> buf(bufSize);
+        std::lock_guard<std::mutex> capsaLock(m_capsaMutex);
         capsaInitialize();
         u64 actualSize = 0;
         Result r = capsaLoadAlbumFile(&f->capsEntry.file_id, &actualSize, buf.data(), bufSize);
@@ -610,6 +659,7 @@ bool Gallery::serveFileToSocket(const std::string& filename, int sock, long rang
 
     // Videos: use capsaOpenAlbumMovieStream for streaming
     // This is the correct way - works regardless of emuMMC/sysMMC
+    std::lock_guard<std::mutex> capsaLock(m_capsaMutex);
     capsaInitialize();
 
     u64 streamHandle = 0;
