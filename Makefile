@@ -76,6 +76,9 @@ $(BUILD)/%.o: source/%.cpp | $(BUILD)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
+# html_data.cpp is included by server.cpp; rebuild when the web UI changes
+$(BUILD)/server.o: include/html_data.cpp
+
 # Compile C sources
 $(BUILD)/%.o: source/%.c | $(BUILD)
 	@echo "Compiling $<"

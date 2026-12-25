@@ -91,7 +91,7 @@ void UI::present() {
     framebufferEnd(&m_fb);
 }
 
-void UI::drawInfo(const std::string& ip, int port, int mediaCount) {
+void UI::drawInfo(const std::string& ip, int port, int mediaCount, bool pinEnabled) {
     m_buf = (u32*)framebufferBegin(&m_fb, &m_stride);
     clear(COL_BG);
 
@@ -121,10 +121,11 @@ void UI::drawInfo(const std::string& ip, int port, int mediaCount) {
     if (networkAvailable) {
         drawTextCentered("Open the URL in your browser", contentY, COL_MUTED, 2);
         drawTextCentered(url, contentY + 32, COL_ACCENT, 2);
-        drawRect((FB_WIDTH - divW) / 2, contentY + 62, divW, 1, COL_BORDER);
-        drawTextCentered("or scan the QR code", contentY + 74, COL_MUTED, 2);
+        drawTextCentered("Use http://  -  phones often rewrite this to https", contentY + 58, COL_MUTED, 2);
+        drawRect((FB_WIDTH - divW) / 2, contentY + 84, divW, 1, COL_BORDER);
+        drawTextCentered("or scan the QR code", contentY + 96, COL_MUTED, 2);
 
-        int qrY = contentY + 106;
+        int qrY = contentY + 128;
         drawQR(url, -1, qrY, qrSize);
         contentBottom = qrY + qrTotalPx;
     } else {
@@ -135,19 +136,21 @@ void UI::drawInfo(const std::string& ip, int port, int mediaCount) {
 
     // Media count — vertically centered between QR bottom and footer
     int footerTop = FB_HEIGHT - 50;
-    // Block height: 1 (divider) + 14 + 18 (label) + 14 + 40 (number) = ~87px
-    int blockH = 87;
+    // Block height: divider + label + count + PIN status
+    int blockH = 112;
     int blockTop = contentBottom + (footerTop - contentBottom - blockH) / 2;
     drawRect((FB_WIDTH - divW) / 2, blockTop, divW, 1, COL_BORDER);
     drawTextCentered("Media files found", blockTop + 14, COL_MUTED, 2);
     drawTextCentered(countStr, blockTop + 40, COL_TEXT, 5);
+    drawTextCentered(pinEnabled ? "Browser delete PIN is on" : "Press [X] to set a delete PIN",
+                     blockTop + 86, pinEnabled ? COL_ACCENT : COL_MUTED, 2);
 
     // ── Bottom bar ────────────────────────────────────────────────────────
     int barY = FB_HEIGHT - 50;
     drawRect(0, barY, FB_WIDTH, 1, COL_BORDER);
     drawRect(0, barY + 1, FB_WIDTH, FB_HEIGHT - barY - 1, COL_SURFACE);
 
-    drawTextCentered("Press  [Y]  to rescan     [+]  to exit", barY + 8, COL_MUTED, 2);
+    drawTextCentered("[Y] rescan    [X] PIN    [+] exit", barY + 8, COL_MUTED, 2);
     drawTextCentered("NXShare v1.9.0  ---  by musebrot <3", barY + 30, COL_DIM, 2);
 
     present();
@@ -158,5 +161,13 @@ void UI::drawScanning() {
     clear(COL_BG);
     drawTextCentered("Scanning album...", FB_HEIGHT / 2 - 24, COL_TEXT, 3);
     drawTextCentered("Looking for new screenshots and videos", FB_HEIGHT / 2 + 20, COL_MUTED, 2);
+    present();
+}
+
+void UI::drawNotice(const std::string& title, const std::string& detail) {
+    m_buf = (u32*)framebufferBegin(&m_fb, &m_stride);
+    clear(COL_BG);
+    drawTextCentered(title, FB_HEIGHT / 2 - 24, COL_TEXT, 3);
+    drawTextCentered(detail, FB_HEIGHT / 2 + 20, COL_MUTED, 2);
     present();
 }

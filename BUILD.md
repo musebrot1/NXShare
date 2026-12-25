@@ -104,6 +104,9 @@ Copy `NXShare.nro` to the `switch/` folder on your SD card:
 
 - 📷 View and download all files from the Album in the browser
 - ⬇️ Download individual files with one click
-- ✅ Select and download multiple files at once
+- ✅ Select and download multiple files as a zip
+- 🎮 Download the current game as a foldered zip
 - 🔍 Filter by screenshots/videos or games
+- 🔄 New captures appear while the app stays open
+- 🔒 Delete is shown in the browser and stays PIN-locked until you press X on the Switch to set a PIN
 
