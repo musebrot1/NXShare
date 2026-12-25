@@ -20,7 +20,9 @@ class UI {
 public:
     UI();
     ~UI();
-    void drawInfo(const std::string& ip, int port, int mediaCount);
+    void drawInfo(const std::string& ip, int port, int mediaCount, bool pinEnabled);
+    void drawScanning();
+    void drawNotice(const std::string& title, const std::string& detail);
 
 private:
     Framebuffer m_fb;

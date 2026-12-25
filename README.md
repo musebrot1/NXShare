@@ -30,7 +30,13 @@ NXShare is also available in the Homebrew App Store
 
 - Launch NXShare from the Homebrew Launcher (Applet Mode)
 - The screen shows a URL / QR code. Open the URL in any browser on the same network, or scan the QR code
--  Browse, preview and download your media
+- Browse, preview and download your media
+- After taking more screenshots, press **Y** on the Switch or tap refresh in the browser to rescan without relaunching
+- NXShare also watches the album while it is open, so new captures appear automatically
+- Select files and download them as a zip, or download the current game folder
+- Type the URL with **http://** if the browser rewrites it to https
+- Delete is always available in the browser. It stays locked until you press **X** on the Switch and set a PIN
+- Optional: a PIN can also live in `sdmc:/switch/NXShare/pin.txt`
 
 ---
 

@@ -1,5 +1,6 @@
 #include "server.hpp"
 #include "gallery.hpp"
+#include "zip.hpp"
 #include <switch.h>
 #include <errno.h>
 #include <stdio.h>
@@ -13,15 +14,21 @@
 #include <fcntl.h>
 #include <sstream>
 #include <algorithm>
+#include <vector>
 
 // Embedded web frontend - include directly so no linker symbol needed
 #include "html_data.cpp"  // lives in include/
 #include "thumb.hpp"
 #include "png_placeholder.hpp"
 
-Server::Server(int port, Gallery* gallery)
-    : m_port(port), m_socket(-1), m_gallery(gallery),
-      m_running(false), m_restartRequested(false),
+struct ClientJob {
+    Server* server;
+    int sock;
+};
+
+Server::Server(int port, Gallery* gallery, Auth* auth)
+    : m_port(port), m_socket(-1), m_gallery(gallery), m_auth(auth),
+      m_running(false), m_restartRequested(false), m_activeClients(0),
       m_thread(), m_threadStarted(false) {}
 
 Server::~Server() {
@@ -47,6 +54,9 @@ void Server::stop() {
     m_restartRequested.store(true);
     pthread_join(m_thread, nullptr);
     m_threadStarted = false;
+
+    while (m_activeClients.load() > 0)
+        svcSleepThread(20000000ULL);
 }
 
 void Server::requestRestart() {
@@ -55,6 +65,16 @@ void Server::requestRestart() {
 
 void* Server::threadFunc(void* arg) {
     ((Server*)arg)->serverLoop();
+    return nullptr;
+}
+
+void* Server::clientThread(void* arg) {
+    ClientJob* job = static_cast<ClientJob*>(arg);
+    job->server->handleClient(job->sock);
+    shutdown(job->sock, SHUT_RDWR);
+    close(job->sock);
+    job->server->m_activeClients.fetch_sub(1);
+    delete job;
     return nullptr;
 }
 
@@ -84,7 +104,7 @@ bool Server::openListeningSocket() {
         return false;
     }
 
-    if (listen(sock, 8) < 0) {
+    if (listen(sock, 16) < 0) {
         close(sock);
         return false;
     }
@@ -117,7 +137,7 @@ void Server::serverLoop() {
         FD_ZERO(&fds);
         FD_SET(m_socket, &fds);
         struct timeval tv = {1, 0}; // 1 second timeout
-        
+
         int ready = select(m_socket + 1, &fds, nullptr, nullptr, &tv);
         if (ready == 0) {
             if (!isNetworkAvailable())
@@ -144,27 +164,71 @@ void Server::serverLoop() {
             continue;
         }
 
-        handleClient(clientSock);
-        shutdown(clientSock, SHUT_RDWR);
-        close(clientSock);
+        if (m_activeClients.load() >= MAX_CLIENTS) {
+            handleClient(clientSock);
+            shutdown(clientSock, SHUT_RDWR);
+            close(clientSock);
+            continue;
+        }
+
+        ClientJob* job = new ClientJob{this, clientSock};
+        m_activeClients.fetch_add(1);
+        pthread_t client;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&client, &attr, clientThread, job) != 0) {
+            m_activeClients.fetch_sub(1);
+            handleClient(clientSock);
+            shutdown(clientSock, SHUT_RDWR);
+            close(clientSock);
+            delete job;
+        }
+        pthread_attr_destroy(&attr);
     }
 
     closeListeningSocket();
 }
 
+bool Server::readRequest(int sock, std::string& raw) {
+    raw.clear();
+    char buf[4096];
+    while (raw.find("\r\n\r\n") == std::string::npos) {
+        int received = recv(sock, buf, sizeof(buf), 0);
+        if (received <= 0) return false;
+        raw.append(buf, received);
+        if (raw.size() > 65536) return false;
+    }
+
+    size_t headerEnd = raw.find("\r\n\r\n") + 4;
+    int contentLength = 0;
+    std::istringstream headers(raw.substr(0, headerEnd));
+    std::string line;
+    while (std::getline(headers, line)) {
+        if (line.size() >= 15 && (line.find("Content-Length:") == 0 || line.find("content-length:") == 0)) {
+            contentLength = atoi(line.c_str() + 15);
+            break;
+        }
+    }
+    if (contentLength < 0) contentLength = 0;
+    if (contentLength > 65536) return false;
+
+    while ((int)(raw.size() - headerEnd) < contentLength) {
+        int received = recv(sock, buf, sizeof(buf), 0);
+        if (received <= 0) return false;
+        raw.append(buf, received);
+    }
+    return true;
+}
+
 void Server::handleClient(int clientSock) {
-    // Prevent dead clients from blocking recovery or shutdown indefinitely.
-    struct timeval tv = {5, 0};
-    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    // Time out hung request reads. Leave send blocking so large zips and videos can finish.
+    struct timeval recvTv = {5, 0};
+    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &recvTv, sizeof(recvTv));
 
-    // Read request
-    char buf[4096] = {};
-    int received = recv(clientSock, buf, sizeof(buf) - 1, 0);
-    if (received <= 0) return;
-
-    buf[received] = '\0';
-    ClientRequest req = parseRequest(std::string(buf));
+    std::string raw;
+    if (!readRequest(clientSock, raw)) return;
+    ClientRequest req = parseRequest(raw);
 
     // Route
     if (req.path == "/" || req.path == "/index.html") {
@@ -203,7 +267,7 @@ ClientRequest Server::parseRequest(const std::string& raw) {
     std::istringstream stream(raw);
     std::string line;
     std::getline(stream, line);
-    
+
     // Parse "GET /path?query HTTP/1.1"
     size_t sp1 = line.find(' ');
     size_t sp2 = line.rfind(' ');
@@ -212,10 +276,10 @@ ClientRequest Server::parseRequest(const std::string& raw) {
         req.path   = "/";
         return req;
     }
-    
+
     req.method = line.substr(0, sp1);
     std::string pathQuery = line.substr(sp1 + 1, sp2 - sp1 - 1);
-    
+
     size_t qmark = pathQuery.find('?');
     if (qmark != std::string::npos) {
         req.path  = pathQuery.substr(0, qmark);
@@ -223,8 +287,8 @@ ClientRequest Server::parseRequest(const std::string& raw) {
     } else {
         req.path = pathQuery;
     }
-    
-    // Parse remaining headers for Range:
+
+    int contentLength = 0;
     while (std::getline(stream, line)) {
         if (line.empty() || line == "\r") break;
         if (line.find("Range:") == 0 || line.find("range:") == 0) {
@@ -240,12 +304,30 @@ ClientRequest Server::parseRequest(const std::string& raw) {
                 if (!startStr.empty()) req.rangeStart = atoll(startStr.c_str());
                 if (!endStr.empty())   req.rangeEnd   = atoll(endStr.c_str());
             }
+        } else if (line.find("Content-Length:") == 0 || line.find("content-length:") == 0) {
+            contentLength = atoi(line.c_str() + 15);
+        } else if (line.find("X-NXShare-Pin:") == 0 || line.find("x-nxshare-pin:") == 0) {
+            req.pin = line.substr(14);
+            while (!req.pin.empty() && (req.pin[0] == ' ' || req.pin[0] == '\t'))
+                req.pin.erase(req.pin.begin());
+            while (!req.pin.empty() && (req.pin.back() == '\r' || req.pin.back() == ' '))
+                req.pin.pop_back();
         }
     }
+
+    size_t headerEnd = raw.find("\r\n\r\n");
+    if (headerEnd != std::string::npos && contentLength > 0) {
+        size_t bodyStart = headerEnd + 4;
+        if (bodyStart < raw.size())
+            req.body = raw.substr(bodyStart, (size_t)contentLength);
+    }
+
+    if (req.pin.empty())
+        req.pin = getQueryParam(req.query, "pin");
     return req;
 }
 
-std::string Server::getQueryParam(const std::string& query, const std::string& key) {
+std::string Server::getQueryParam(const std::string& query, const std::string& key) const {
     std::string search = key + "=";
     size_t pos = query.find(search);
     if (pos == std::string::npos) return "";
@@ -255,7 +337,7 @@ std::string Server::getQueryParam(const std::string& query, const std::string& k
     return urlDecode(query.substr(pos, end - pos));
 }
 
-std::string Server::urlDecode(const std::string& s) {
+std::string Server::urlDecode(const std::string& s) const {
     std::string out;
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '+') {
@@ -276,65 +358,186 @@ void Server::handleIndex(int sock) {
     // Serve embedded HTML
     const char* start = _binary_data_web_index_html_start;
     size_t size = strlen(start);
-    
+
     std::ostringstream header;
     header << "HTTP/1.1 200 OK\r\n";
     header << "Content-Type: text/html; charset=utf-8\r\n";
     header << "Content-Length: " << size << "\r\n";
     header << "Connection: close\r\n";
     header << "\r\n";
-    
+
     std::string hdr = header.str();
     send(sock, hdr.c_str(), hdr.size(), 0);
     send(sock, start, size, 0);
+}
+
+void Server::parseListFilters(const ClientRequest& req, std::string& filter, std::string& game,
+                              std::string& storage, int& year, int& month) const {
+    filter = getQueryParam(req.query, "filter");
+    game = getQueryParam(req.query, "game");
+    storage = getQueryParam(req.query, "storage");
+    year = 0;
+    month = 0;
+    std::string yearStr = getQueryParam(req.query, "year");
+    std::string monthStr = getQueryParam(req.query, "month");
+    if (!yearStr.empty()) year = atoi(yearStr.c_str());
+    if (!monthStr.empty()) month = atoi(monthStr.c_str());
+}
+
+std::vector<std::string> Server::parseFilenameList(const ClientRequest& req) const {
+    std::vector<std::string> names;
+    std::string src = req.body;
+    if (src.empty()) src = getQueryParam(req.query, "files");
+    std::string current;
+    for (char c : src) {
+        if (c == '\n' || c == '\r' || c == ',' || c == '|') {
+            if (!current.empty()) {
+                names.push_back(urlDecode(current));
+                current.clear();
+            }
+        } else {
+            current += c;
+        }
+    }
+    if (!current.empty()) names.push_back(urlDecode(current));
+    return names;
 }
 
 void Server::handleAPI(int sock, const ClientRequest& req) {
     // /api/list?offset=0&limit=50&filter=screenshots|videos|""&game=...&year=...&month=...&storage=system|sd
     if (req.path == "/api/list") {
         int offset = 0, limit = 50, year = 0, month = 0;
-        std::string filter = getQueryParam(req.query, "filter");
-        std::string game   = getQueryParam(req.query, "game");
-        std::string storage = getQueryParam(req.query, "storage");
+        std::string filter, game, storage;
+        parseListFilters(req, filter, game, storage, year, month);
         std::string offsetStr = getQueryParam(req.query, "offset");
         std::string limitStr  = getQueryParam(req.query, "limit");
-        std::string yearStr   = getQueryParam(req.query, "year");
-        std::string monthStr  = getQueryParam(req.query, "month");
         if (!offsetStr.empty()) offset = atoi(offsetStr.c_str());
         if (!limitStr.empty())  limit  = atoi(limitStr.c_str());
-        if (!yearStr.empty())   year   = atoi(yearStr.c_str());
-        if (!monthStr.empty())  month  = atoi(monthStr.c_str());
-        
+        if (limit < 0) limit = 0;
+        if (limit > 100000) limit = 100000;
+
         std::string json = m_gallery->toJSON(offset, limit, filter, game, year, month, storage);
         sendResponse(sock, 200, "application/json; charset=utf-8", json);
         return;
     }
-    
+
+    if (req.path == "/api/status") {
+        std::ostringstream json;
+        json << "{\"count\":" << m_gallery->getCount()
+             << ",\"generation\":" << m_gallery->getGeneration()
+             << ",\"screenshots\":" << m_gallery->getScreenshotCount()
+             << ",\"videos\":" << m_gallery->getVideoCount()
+             << ",\"deleteEnabled\":" << (m_auth && m_auth->deleteEnabled() ? "true" : "false")
+             << "}";
+        sendResponse(sock, 200, "application/json; charset=utf-8", json.str());
+        return;
+    }
+
+    if (req.path == "/api/filenames") {
+        int year = 0, month = 0;
+        std::string filter, game, storage;
+        parseListFilters(req, filter, game, storage, year, month);
+        auto names = m_gallery->listFilenames(filter, game, year, month, storage);
+        std::ostringstream json;
+        json << "{\"files\":[";
+        for (size_t i = 0; i < names.size(); i++) {
+            if (i) json << ",";
+            json << "\"" << names[i] << "\"";
+        }
+        json << "]}";
+        sendResponse(sock, 200, "application/json; charset=utf-8", json.str());
+        return;
+    }
+
     // /api/refresh - rescan gallery
     if (req.path == "/api/refresh") {
         m_gallery->scan();
         std::ostringstream json;
-        json << "{\"count\":" << m_gallery->getCount() << "}";
+        json << "{\"count\":" << m_gallery->getCount()
+             << ",\"generation\":" << m_gallery->getGeneration() << "}";
         sendResponse(sock, 200, "application/json; charset=utf-8", json.str());
         return;
     }
-    
+
+    if (req.path == "/api/zip") {
+        handleZip(sock, req);
+        return;
+    }
+
+    if (req.path == "/api/delete") {
+        handleDelete(sock, req);
+        return;
+    }
+
     sendNotFound(sock);
+}
+
+void Server::handleZip(int sock, const ClientRequest& req) {
+    std::vector<MediaFile> files;
+    auto names = parseFilenameList(req);
+    if (!names.empty()) {
+        for (const auto& name : names) {
+            if (name.find("..") != std::string::npos) continue;
+            MediaFile file;
+            if (m_gallery->copyByFilename(name, file))
+                files.push_back(file);
+        }
+    } else {
+        int year = 0, month = 0;
+        std::string filter, game, storage;
+        parseListFilters(req, filter, game, storage, year, month);
+        files = m_gallery->copyMatching(filter, game, year, month, storage);
+    }
+
+    if (files.empty()) {
+        sendNotFound(sock);
+        return;
+    }
+
+    bool groupByGame = getQueryParam(req.query, "folders") != "0";
+    std::string downloadName = "NXShare.zip";
+    std::string game = getQueryParam(req.query, "game");
+    if (!game.empty()) downloadName = "NXShare-game.zip";
+    sendZipToSocket(sock, m_gallery, files, groupByGame, downloadName);
+}
+
+void Server::handleDelete(int sock, const ClientRequest& req) {
+    if (!m_auth || !m_auth->deleteEnabled()) {
+        sendForbidden(sock, "Delete requires a PIN set on the Switch");
+        return;
+    }
+    if (!m_auth->checkPin(req.pin)) {
+        sendForbidden(sock, "PIN required");
+        return;
+    }
+
+    auto names = parseFilenameList(req);
+    int deleted = 0;
+    for (const auto& name : names) {
+        if (name.find("..") != std::string::npos) continue;
+        if (m_gallery->deleteFile(name)) deleted++;
+    }
+    if (deleted > 0) m_gallery->scan();
+
+    std::ostringstream json;
+    json << "{\"deleted\":" << deleted << ",\"count\":" << m_gallery->getCount()
+         << ",\"generation\":" << m_gallery->getGeneration() << "}";
+    sendResponse(sock, 200, "application/json; charset=utf-8", json.str());
 }
 
 void Server::handleMedia(int sock, const ClientRequest& req) {
     // /media/<filename>
     std::string filename = req.path.substr(7); // strip "/media/"
     filename = urlDecode(filename);
-    
+
     // Security: reject paths with ".."
     if (filename.find("..") != std::string::npos) {
         sendNotFound(sock);
         return;
     }
-    
-    const MediaFile* file = m_gallery->findByFilename(filename);
-    if (!file) {
+
+    MediaFile file;
+    if (!m_gallery->copyByFilename(filename, file)) {
         sendNotFound(sock);
         return;
     }
@@ -361,16 +564,16 @@ void Server::handleThumb(int sock, const ClientRequest& req) {
     filename = urlDecode(filename);
     if (filename.find("..") != std::string::npos) { sendNotFound(sock); return; }
 
-    const MediaFile* file = m_gallery->findByFilename(filename);
-    if (!file) { sendNotFound(sock); return; }
+    MediaFile file;
+    if (!m_gallery->copyByFilename(filename, file)) { sendNotFound(sock); return; }
 
     // PNG files have no capsa entry — serve the actual PNG file as thumbnail
     // The browser scales it down via CSS; lazy loading keeps performance acceptable
     {
-        const std::string& fp = file->fullPath;
+        const std::string& fp = file.fullPath;
         std::string ext4 = fp.size() > 4 ? fp.substr(fp.size()-4) : "";
         std::transform(ext4.begin(), ext4.end(), ext4.begin(), ::tolower);
-        if (file->gameId == "png" || ext4 == ".png") {
+        if (file.gameId == "png" || ext4 == ".png") {
             FILE* f = fopen(fp.c_str(), "rb");
             if (f) {
                 fseek(f, 0, SEEK_END);
@@ -405,54 +608,22 @@ void Server::handleThumb(int sock, const ClientRequest& req) {
         return;
     }
 
-    if (false) { // placeholder for old video branch
-        // No matching jpg - send a tiny 1x1 transparent placeholder
-        // (1x1 grey JPEG, 329 bytes)
-        static const uint8_t placeholder[] = {
-            0xFF,0xD8,0xFF,0xE0,0x00,0x10,0x4A,0x46,0x49,0x46,0x00,0x01,0x01,0x00,0x00,0x01,
-            0x00,0x01,0x00,0x00,0xFF,0xDB,0x00,0x43,0x00,0x08,0x06,0x06,0x07,0x06,0x05,0x08,
-            0x07,0x07,0x07,0x09,0x09,0x08,0x0A,0x0C,0x14,0x0D,0x0C,0x0B,0x0B,0x0C,0x19,0x12,
-            0x13,0x0F,0x14,0x1D,0x1A,0x1F,0x1E,0x1D,0x1A,0x1C,0x1C,0x20,0x24,0x2E,0x27,0x20,
-            0x22,0x2C,0x23,0x1C,0x1C,0x28,0x37,0x29,0x2C,0x30,0x31,0x34,0x34,0x34,0x1F,0x27,
-            0x39,0x3D,0x38,0x32,0x3C,0x2E,0x33,0x34,0x32,0xFF,0xC0,0x00,0x0B,0x08,0x00,0x01,
-            0x00,0x01,0x01,0x01,0x11,0x00,0xFF,0xC4,0x00,0x1F,0x00,0x00,0x01,0x05,0x01,0x01,
-            0x01,0x01,0x01,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x02,0x03,0x04,
-            0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0xFF,0xC4,0x00,0xB5,0x10,0x00,0x02,0x01,0x03,
-            0x03,0x02,0x04,0x03,0x05,0x05,0x04,0x04,0x00,0x00,0x01,0x7D,0x01,0x02,0x03,0x00,
-            0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,0x22,0x71,0x14,0x32,
-            0x81,0x91,0xA1,0x08,0x23,0x42,0xB1,0xC1,0x15,0x52,0xD1,0xF0,0x24,0x33,0x62,0x72,
-            0x82,0x09,0x0A,0x16,0x17,0x18,0x19,0x1A,0x25,0x26,0x27,0x28,0x29,0x2A,0x34,0x35,
-            0x36,0x37,0x38,0x39,0x3A,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4A,0x53,0x54,0x55,
-            0x56,0x57,0x58,0x59,0x5A,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6A,0x73,0x74,0x75,
-            0x76,0x77,0x78,0x79,0x7A,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8A,0x92,0x93,0x94,
-            0x95,0x96,0x97,0x98,0x99,0x9A,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xB2,
-            0xB3,0xB4,0xB5,0xB6,0xB7,0xB8,0xB9,0xBA,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,
-            0xCA,0xD2,0xD3,0xD4,0xD5,0xD6,0xD7,0xD8,0xD9,0xDA,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,
-            0xE7,0xE8,0xE9,0xEA,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0xFA,0xFF,0xDA,
-            0x00,0x08,0x01,0x01,0x00,0x00,0x3F,0x00,0xFB,0xD6,0xFF,0xD9
-        };
-        char hdr[256];
-        int hdrLen = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n"
-            "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            sizeof(placeholder));
-        send(sock, hdr, hdrLen, 0);
-        send(sock, (const char*)placeholder, sizeof(placeholder), 0);
-        return;
-    }
-    sendFile(sock, file->fullPath, getMimeType(file->fullPath));
+    sendFile(sock, file.fullPath, getMimeType(file.fullPath));
 }
 
 void Server::sendResponse(int sock, int code, const std::string& contentType,
                           const std::string& body) {
+    const char* reason = (code == 200) ? "OK" : (code == 403) ? "Forbidden" : (code == 404) ? "Not Found" : "OK";
     std::ostringstream header;
-    header << "HTTP/1.1 " << code << " OK\r\n";
+    header << "HTTP/1.1 " << code << " " << reason << "\r\n";
     header << "Content-Type: " << contentType << "\r\n";
     header << "Content-Length: " << body.size() << "\r\n";
+    header << "Cache-Control: no-store\r\n";
     header << "Access-Control-Allow-Origin: *\r\n";
+    header << "Access-Control-Allow-Headers: X-NXShare-Pin, Content-Type\r\n";
     header << "Connection: close\r\n";
     header << "\r\n";
-    
+
     std::string hdr = header.str();
     send(sock, hdr.c_str(), hdr.size(), 0);
     send(sock, body.c_str(), body.size(), 0);
@@ -527,10 +698,14 @@ void Server::sendNotFound(int sock) {
     sendResponse(sock, 404, "text/plain", "404 Not Found");
 }
 
+void Server::sendForbidden(int sock, const std::string& message) {
+    sendResponse(sock, 403, "text/plain", message);
+}
+
 std::string Server::guessMime(const std::string& filename) {
     std::string lower = filename;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    
+
     if (lower.size() >= 4) {
         std::string ext = lower.substr(lower.size() - 4);
         if (ext == ".jpg") return "image/jpeg";
